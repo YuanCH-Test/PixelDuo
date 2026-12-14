@@ -29,6 +29,7 @@ import android.view.ViewParent;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -78,17 +79,21 @@ final class PixelHooks {
      * percentage. Whatever the system trusts is therefore the only reading worth
      * reproducing here. -1 means "the controller has not answered yet".
      */
-    static volatile int sSystemLevel = -1;
-    static volatile boolean sSystemCharging;
     /**
-     * Whether the controller has actually received a battery update.
+     * The controller instance that most recently reported a real battery update.
      *
-     * <p>Without this gate {@code mLevel} is dangerous: it is an {@code int} that
-     * starts at 0, so a hook that fires before the first real delivery - or a ROM
-     * whose broadcast never arrives - reads a confident "0%" and locks onto it.
-     * The controller exposes {@code mHasReceivedBattery} for exactly this.
+     * <p>The level is read live off this instance rather than copied into a static
+     * cell. SystemUI builds more than one BatteryControllerImpl (status bar, keyguard,
+     * shade) and each starts at mLevel = 0; copying let a freshly built one write
+     * that 0 over a good reading from another, which is exactly how the glyph drew
+     * 0 % while the sampler had 66.
+     *
+     * <p>Held weakly: the controller outlives this module and must not be kept alive.
      */
-    static volatile boolean sSystemLevelKnown;
+    private static WeakReference<Object> sController = new WeakReference<>(null);
+    private static volatile java.lang.reflect.Field sLevelField;
+    private static volatile java.lang.reflect.Field sChargingField;
+    private static volatile java.lang.reflect.Field sPluggedField;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Map<View, Host> HOSTS = new WeakHashMap<>();
@@ -167,6 +172,9 @@ final class PixelHooks {
             TrioHooks.log(TrioHooks.LOG_WARN, "PixelOS: BatteryControllerImpl.mLevel missing");
             return 0;
         }
+        sLevelField = levelField;
+        sChargingField = chargingField;
+        sPluggedField = pluggedField;
         // onReceive runs on the broadcast for every battery update; the level on
         // the instance is already current by the time the after callback runs.
         Method receive = Refl.methodDeep(controller, "onReceive",
@@ -181,24 +189,44 @@ final class PixelHooks {
         return count;
     }
 
+    /**
+     * Remembers which controller instance is the live one.
+     *
+     * <p>Only an instance that has actually received a battery update qualifies, so
+     * a freshly constructed one cannot displace a controller that already knows the
+     * level; and a 0 from a second instance never displaces a non-zero reading.
+     */
     private static void publishBattery(Object controller, java.lang.reflect.Field levelField,
                                        java.lang.reflect.Field chargingField,
                                        java.lang.reflect.Field pluggedField,
                                        java.lang.reflect.Field receivedField) {
         try {
-            boolean received = Refl.getBool(receivedField, controller, true);
+            if (controller == null) return;
+            if (!Refl.getBool(receivedField, controller, true)) return;
             int level = Refl.getInt(levelField, controller, -1);
             if (level < 0 || level > 100) return;
-            // A controller that has not been told anything yet sits at 0, which is
-            // indistinguishable from an empty battery. Refuse that reading.
-            if (!received && level == 0) return;
-            sSystemLevel = level;
-            sSystemLevelKnown = true;
-            sSystemCharging = Refl.getBool(chargingField, controller, false)
-                    || Refl.getBool(pluggedField, controller, false);
+            Object current = sController.get();
+            if (current != null && current != controller && level == 0) return;
+            sController = new WeakReference<>(controller);
         } catch (Throwable ignored) {
-            // keep the last reading
+            // keep the last binding
         }
+    }
+
+    /** The live level from the controller, or -1 when it cannot be read. */
+    private static int liveSystemLevel() {
+        Object controller = sController.get();
+        java.lang.reflect.Field level = sLevelField;
+        if (controller == null || level == null) return -1;
+        int value = Refl.getInt(level, controller, -1);
+        return (value < 0 || value > 100) ? -1 : value;
+    }
+
+    private static boolean liveSystemCharging() {
+        Object controller = sController.get();
+        if (controller == null) return false;
+        return Refl.getBool(sChargingField, controller, false)
+                || Refl.getBool(sPluggedField, controller, false);
     }
 
     private static int hookTint(HookRuntime module, Class<?> viewClass) {
@@ -386,6 +414,7 @@ final class PixelHooks {
         long nextSample;
         int batteryLevel = -1;
         int lastLoggedLevel = Integer.MIN_VALUE;
+        long nextStateLog;
 
         Host(View row) {
             this.row = row;
@@ -523,12 +552,13 @@ final class PixelHooks {
         private void sampleBattery(Context ctx) {
             // SystemUI's own reading first: on a ported ROM the battery HAL can
             // answer nothing while the system still draws a correct percentage.
-            if (sSystemLevelKnown && sSystemLevel >= 0) {
-                batteryLevel = sSystemLevel;
-                state.charging = sSystemCharging;
+            final int system = liveSystemLevel();
+            if (system >= 0) {
+                batteryLevel = system;
+                state.charging = liveSystemCharging();
                 state.low = batteryLevel <= 15;
                 TrioState.sChargingAttached = state.charging;
-                logBattery("controller", sSystemLevel);
+                logBattery("controller", system);
                 return;
             }
             final BatteryManager bm = ctx.getSystemService(BatteryManager.class);
@@ -604,14 +634,23 @@ final class PixelHooks {
                 ViewGroup group = (ViewGroup) icons;
                 for (int i = 0; i < group.getChildCount(); i++) {
                     View child = group.getChildAt(i);
+                    int c = 0;
+                    // StatusBarIconView keeps the colour in mIconColor ...
                     Object colour = Refl.get(iconColourField(child.getClass()), child);
-                    if (colour instanceof Number) {
-                        int c = ((Number) colour).intValue();
-                        if (c != 0) {
-                            ink = c;
-                            TrioState.ADAPTER_INK.put(glyphView, c);
-                            return;
+                    if (colour instanceof Number) c = ((Number) colour).intValue();
+                    if (c == 0) {
+                        // ... while the modern Wi-Fi / mobile views keep it in their
+                        // binding, which is where onIconTintChanged lands.
+                        Object binding = Refl.get(BINDING_FIELD(child.getClass()), child);
+                        if (binding != null) {
+                            Object v = Refl.get(TINT_FIELD(binding.getClass()), binding);
+                            if (v instanceof Number) c = ((Number) v).intValue();
                         }
+                    }
+                    if (c != 0) {
+                        ink = c;
+                        TrioState.ADAPTER_INK.put(glyphView, c);
+                        return;
                     }
                 }
             } catch (Throwable ignored) {
@@ -619,16 +658,64 @@ final class PixelHooks {
             }
         }
 
+        /** The {@code binding} field of a modern status bar view, cached. */
+        private static final Map<Class<?>, java.lang.reflect.Field> BINDING_FIELD = new HashMap<>();
+        /** The tint field inside a binding, cached. */
+        private static final Map<Class<?>, java.lang.reflect.Field> TINT_FIELD = new HashMap<>();
+
+        static java.lang.reflect.Field BINDING_FIELD(Class<?> type) {
+            synchronized (BINDING_FIELD) {
+                if (!BINDING_FIELD.containsKey(type)) {
+                    BINDING_FIELD.put(type, Refl.field(type, "binding"));
+                }
+                return BINDING_FIELD.get(type);
+            }
+        }
+
+        static java.lang.reflect.Field TINT_FIELD(Class<?> type) {
+            synchronized (TINT_FIELD) {
+                if (!TINT_FIELD.containsKey(type)) {
+                    java.lang.reflect.Field f = null;
+                    for (String name : new String[] {"iconColor", "tint", "mIconColor", "decorColor"}) {
+                        f = Refl.field(type, name);
+                        if (f != null) break;
+                    }
+                    TINT_FIELD.put(type, f);
+                }
+                return TINT_FIELD.get(type);
+            }
+        }
+
         private void publishState() {
             // TrioState.refresh() copies the statics into instance fields and
             // keeps the battery fields we set (MIUI fields are absent here).
+            final int before = batteryLevel;
             state.level = batteryLevel;
+            final int assigned = state.level;
             state.refresh();
+            if (TrioConfig.debugLog() && state.level != assigned) {
+                Object f = Refl.field(state.host.getClass(), "mLevel");
+                TrioHooks.log(TrioHooks.LOG_WARN, "PixelOS battery refresh overwrote level: set="
+                        + assigned + " after=" + state.level + " sampled=" + before
+                        + " hostClass=" + state.host.getClass().getName()
+                        + " mLevelField=" + f);
+            }
+            // The renderer must draw what was sampled, not what refresh() found on
+            // a view that has no battery fields at all.
+            state.level = batteryLevel;
             state.wifiLevel = TrioState.sWifiLevel;
             state.wifiPresent = TrioState.sWifiPresent;
             state.mobileLevel = TrioState.sMobileLevel;
             state.wifiStandard = TrioState.sWifiPresent ? TrioState.sWifiStandard : "";
             state.mobileType = TrioState.sMobileType;
+            if (TrioConfig.debugLog()) {
+                final long now = android.os.SystemClock.elapsedRealtime();
+                if (now >= nextStateLog) {
+                    nextStateLog = now + 2000L;
+                    TrioHooks.log(TrioHooks.LOG_INFO, "PixelOS battery state: sampled=" + batteryLevel
+                            + " published=" + state.level + " charging=" + state.charging);
+                }
+            }
         }
 
         private void logBattery(String source, int percent) {
@@ -857,6 +944,29 @@ final class PixelHooks {
     private static final class Glyph extends Drawable {
         final Host host;
         final Paint layerPaint = new Paint();
+        private long nextDrawLog;
+        private String lastDrawNote;
+
+        /**
+         * Traces what the frame is actually built from: the state values as they
+         * reach the renderer, not as they were sampled. Shares the "PixelOS battery"
+         * prefix with the sampling log so one filter shows the whole chain.
+         */
+        private void logDraw(int w, int h) {
+            if (!TrioConfig.debugLog()) return;
+            final long now = android.os.SystemClock.elapsedRealtime();
+            if (now < nextDrawLog) return;
+            nextDrawLog = now + 2000L;
+            String note = "PixelOS battery draw: level=" + host.state.level
+                    + " charging=" + host.state.charging
+                    + " wifi=" + host.state.wifiLevel + "/" + host.state.wifiPresent
+                    + " mob=" + host.state.mobileLevel + " fg=" + Integer.toHexString(host.state.foreground())
+                    + " size=" + w + "x" + h;
+            if (!note.equals(lastDrawNote)) {
+                lastDrawNote = note;
+                TrioHooks.log(TrioHooks.LOG_INFO, note);
+            }
+        }
         Glyph(Host host) { this.host = host; }
 
         @Override public void draw(Canvas canvas) {
@@ -868,6 +978,7 @@ final class PixelHooks {
                         getBounds().right, getBounds().bottom, layerPaint);
                 canvas.translate(getBounds().left, getBounds().top);
                 canvas.clipRect(0, 0, getBounds().width(), getBounds().height());
+                logDraw(getBounds().width(), getBounds().height());
                 TrioRenderer.drawState(canvas, getBounds().width(), getBounds().height(),
                         host.state, TrioConfig.get());
             } catch (Throwable error) {
