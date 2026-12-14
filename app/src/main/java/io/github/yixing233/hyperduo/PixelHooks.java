@@ -313,6 +313,7 @@ final class PixelHooks {
         boolean failed;
         long nextSample;
         int batteryLevel = -1;
+        int lastLoggedLevel = Integer.MIN_VALUE;
 
         Host(View row) {
             this.row = row;
@@ -402,24 +403,7 @@ final class PixelHooks {
         private void sampleNow() {
             final Context ctx = context;
             if (ctx == null) return;
-            try {
-                Intent battery = ctx.registerReceiver(null,
-                        new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-                if (battery != null) {
-                    int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-                    int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-                    int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS,
-                            BatteryManager.BATTERY_STATUS_UNKNOWN);
-                    int plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-                    if (level >= 0 && scale > 0) {
-                        batteryLevel = Math.round(level * 100f / scale);
-                    }
-                    state.charging = status == BatteryManager.BATTERY_STATUS_CHARGING
-                            || plugged != 0;
-                    state.low = batteryLevel >= 0 && batteryLevel <= 15;
-                    TrioState.sChargingAttached = state.charging;
-                }
-            } catch (Throwable ignored) {}
+            sampleBattery(ctx);
             try {
                 Object pm = ctx.getSystemService(Context.POWER_SERVICE);
                 Object v = Refl.callByName(pm, "isPowerSaveMode");
@@ -449,6 +433,79 @@ final class PixelHooks {
             try {
                 sampleSlots(ctx);
             } catch (Throwable ignored) {}
+        }
+
+        /**
+         * Reads the battery level and charging state.
+         *
+         * <p>Three sources, tried in order, because each one can be empty on a
+         * given ROM while the others still answer:
+         * BATTERY_PROPERTY_CAPACITY (a direct query, independent of any broadcast),
+         * the sticky ACTION_BATTERY_CHANGED intent (the AOSP path, which silently
+         * carries no extras on some builds), and finally the charge counter over
+         * the design capacity.
+         *
+         * <p>A level none of them can answer stays -1 rather than becoming 0: zero
+         * is a real reading, and drawing it would misreport a full battery as dead.
+         */
+        private void sampleBattery(Context ctx) {
+            final BatteryManager bm = ctx.getSystemService(BatteryManager.class);
+            int percent = -1;
+            int status = BatteryManager.BATTERY_STATUS_UNKNOWN;
+            int plugged = 0;
+            try {
+                Intent sticky = ctx.registerReceiver(null,
+                        new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (sticky != null) {
+                    int level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                    int scale = sticky.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                    if (level >= 0 && scale > 0) {
+                        percent = Math.round(level * 100f / scale);
+                    }
+                    status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS,
+                            BatteryManager.BATTERY_STATUS_UNKNOWN);
+                    plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                }
+            } catch (Throwable ignored) {}
+            if (percent < 0 && bm != null) {
+                try {
+                    int capacity = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                    if (capacity >= 0 && capacity <= 100) percent = capacity;
+                } catch (Throwable ignored) {}
+            }
+            if (percent < 0) {
+                // Last resort: the remaining charge over the pack's own design
+                // capacity, which is the pairing the counter property is defined by.
+                try {
+                    long remaining = bm.getLongProperty(
+                            BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+                    long design = batteryDesignMicroAmpHours(ctx);
+                    if (remaining > 0 && design > 0) {
+                        percent = (int) Math.round(100d * remaining / design);
+                        if (percent < 0) percent = 0;
+                        if (percent > 100) percent = 100;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            try {
+                if (status == BatteryManager.BATTERY_STATUS_UNKNOWN && plugged == 0
+                        && bm != null && bm.isCharging()) {
+                    status = BatteryManager.BATTERY_STATUS_CHARGING;
+                }
+            } catch (Throwable ignored) {}
+
+            if (percent >= 0) batteryLevel = percent;
+            if (TrioConfig.debugLog() && percent != lastLoggedLevel) {
+                lastLoggedLevel = percent;
+                TrioHooks.log(TrioHooks.LOG_INFO,
+                        "PixelOS battery: percent=" + percent + " accepted=" + batteryLevel
+                                + " status=" + status + " plugged=" + plugged);
+            }
+            state.charging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == BatteryManager.BATTERY_STATUS_FULL
+                    || plugged != 0;
+            state.low = batteryLevel >= 0 && batteryLevel <= 15;
+            TrioState.sChargingAttached = state.charging;
         }
 
         /**
@@ -495,6 +552,16 @@ final class PixelHooks {
             state.mobileLevel = TrioState.sMobileLevel;
             state.wifiStandard = TrioState.sWifiPresent ? TrioState.sWifiStandard : "";
             state.mobileType = TrioState.sMobileType;
+        }
+
+        /** The pack's design capacity in microamp-hours, or 0 when unknown. */
+        private static long batteryDesignMicroAmpHours(Context ctx) {
+            try {
+                Object service = ctx.getSystemService("batterymanager");
+                Object v = Refl.callByName(service, "getChargeCounterDesign");
+                if (v instanceof Number) return ((Number) v).longValue();
+            } catch (Throwable ignored) {}
+            return 0L;
         }
 
         private void sampleSlots(Context ctx) {
