@@ -66,6 +66,29 @@ final class PixelHooks {
             "com.android.systemui.statusbar.phone.StatusIconContainer";
     private static final String STATUS_ICON_VIEW =
             "com.android.systemui.statusbar.StatusBarIconView";
+    private static final String BATTERY_CONTROLLER =
+            "com.android.systemui.statusbar.policy.BatteryControllerImpl";
+
+    /**
+     * The level and charging state SystemUI itself is working from.
+     *
+     * <p>Read off {@code BatteryControllerImpl.mLevel} rather than asked of the
+     * platform: this is a ported ROM, and the battery HAL answers {@code
+     * BATTERY_PROPERTY_CAPACITY} with nothing while SystemUI still draws a correct
+     * percentage. Whatever the system trusts is therefore the only reading worth
+     * reproducing here. -1 means "the controller has not answered yet".
+     */
+    static volatile int sSystemLevel = -1;
+    static volatile boolean sSystemCharging;
+    /**
+     * Whether the controller has actually received a battery update.
+     *
+     * <p>Without this gate {@code mLevel} is dangerous: it is an {@code int} that
+     * starts at 0, so a hook that fires before the first real delivery - or a ROM
+     * whose broadcast never arrives - reads a confident "0%" and locks onto it.
+     * The controller exposes {@code mHasReceivedBattery} for exactly this.
+     */
+    static volatile boolean sSystemLevelKnown;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Map<View, Host> HOSTS = new WeakHashMap<>();
@@ -125,8 +148,57 @@ final class PixelHooks {
                 call.args[0] = View.GONE;
             }
         }, null);
+        // The battery reading SystemUI itself uses. Hooked on the receiver so the
+        // values are taken as they are updated, not polled from a stale field.
+        Class<?> controller = Refl.cls(BATTERY_CONTROLLER, loader);
+        if (controller != null) {
+            count += hookBatteryController(module, controller);
+        }
         TrioHooks.log(TrioHooks.LOG_INFO,
                 "PixelOS adapter installed, hooks=" + count + " phoneBar=" + phoneBarClass.getName());
+    }
+
+    private static int hookBatteryController(HookRuntime module, Class<?> controller) {
+        final java.lang.reflect.Field levelField = Refl.field(controller, "mLevel");
+        final java.lang.reflect.Field chargingField = Refl.field(controller, "mCharging");
+        final java.lang.reflect.Field pluggedField = Refl.field(controller, "mPluggedIn");
+        final java.lang.reflect.Field receivedField = Refl.field(controller, "mHasReceivedBattery");
+        if (levelField == null) {
+            TrioHooks.log(TrioHooks.LOG_WARN, "PixelOS: BatteryControllerImpl.mLevel missing");
+            return 0;
+        }
+        // onReceive runs on the broadcast for every battery update; the level on
+        // the instance is already current by the time the after callback runs.
+        Method receive = Refl.methodDeep(controller, "onReceive",
+                android.content.Context.class, android.content.Intent.class);
+        int count = after(module, receive, call -> publishBattery(call.receiver,
+                levelField, chargingField, pluggedField, receivedField));
+        // fireBatteryLevelChanged is what pushes the value out to the UI; reading it
+        // there as well covers a ROM whose onReceive is inlined away.
+        Method fire = Refl.methodDeep(controller, "fireBatteryLevelChanged");
+        count += after(module, fire, call -> publishBattery(call.receiver,
+                levelField, chargingField, pluggedField, receivedField));
+        return count;
+    }
+
+    private static void publishBattery(Object controller, java.lang.reflect.Field levelField,
+                                       java.lang.reflect.Field chargingField,
+                                       java.lang.reflect.Field pluggedField,
+                                       java.lang.reflect.Field receivedField) {
+        try {
+            boolean received = Refl.getBool(receivedField, controller, true);
+            int level = Refl.getInt(levelField, controller, -1);
+            if (level < 0 || level > 100) return;
+            // A controller that has not been told anything yet sits at 0, which is
+            // indistinguishable from an empty battery. Refuse that reading.
+            if (!received && level == 0) return;
+            sSystemLevel = level;
+            sSystemLevelKnown = true;
+            sSystemCharging = Refl.getBool(chargingField, controller, false)
+                    || Refl.getBool(pluggedField, controller, false);
+        } catch (Throwable ignored) {
+            // keep the last reading
+        }
     }
 
     private static int hookTint(HookRuntime module, Class<?> viewClass) {
@@ -449,6 +521,16 @@ final class PixelHooks {
          * is a real reading, and drawing it would misreport a full battery as dead.
          */
         private void sampleBattery(Context ctx) {
+            // SystemUI's own reading first: on a ported ROM the battery HAL can
+            // answer nothing while the system still draws a correct percentage.
+            if (sSystemLevelKnown && sSystemLevel >= 0) {
+                batteryLevel = sSystemLevel;
+                state.charging = sSystemCharging;
+                state.low = batteryLevel <= 15;
+                TrioState.sChargingAttached = state.charging;
+                logBattery("controller", sSystemLevel);
+                return;
+            }
             final BatteryManager bm = ctx.getSystemService(BatteryManager.class);
             int percent = -1;
             int status = BatteryManager.BATTERY_STATUS_UNKNOWN;
@@ -495,12 +577,7 @@ final class PixelHooks {
             } catch (Throwable ignored) {}
 
             if (percent >= 0) batteryLevel = percent;
-            if (TrioConfig.debugLog() && percent != lastLoggedLevel) {
-                lastLoggedLevel = percent;
-                TrioHooks.log(TrioHooks.LOG_INFO,
-                        "PixelOS battery: percent=" + percent + " accepted=" + batteryLevel
-                                + " status=" + status + " plugged=" + plugged);
-            }
+            logBattery("platform", percent);
             state.charging = status == BatteryManager.BATTERY_STATUS_CHARGING
                     || status == BatteryManager.BATTERY_STATUS_FULL
                     || plugged != 0;
@@ -552,6 +629,13 @@ final class PixelHooks {
             state.mobileLevel = TrioState.sMobileLevel;
             state.wifiStandard = TrioState.sWifiPresent ? TrioState.sWifiStandard : "";
             state.mobileType = TrioState.sMobileType;
+        }
+
+        private void logBattery(String source, int percent) {
+            if (!TrioConfig.debugLog() || percent == lastLoggedLevel) return;
+            lastLoggedLevel = percent;
+            TrioHooks.log(TrioHooks.LOG_INFO, "PixelOS battery: source=" + source
+                    + " percent=" + percent + " accepted=" + batteryLevel);
         }
 
         /** The pack's design capacity in microamp-hours, or 0 when unknown. */
