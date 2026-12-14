@@ -17,7 +17,7 @@ android {
 
     defaultConfig {
         // Keep the source namespace for upstream merges; install ColorDuo independently.
-        applicationId = "io.github.chorusfruit_233.colorduo"
+        applicationId = "io.github.chorusfruit_233.pixelduo"
         minSdk = 29
         targetSdk = 36
         versionCode = tagVersionCode ?: 10084

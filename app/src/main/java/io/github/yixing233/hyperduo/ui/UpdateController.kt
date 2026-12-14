@@ -40,6 +40,8 @@ import java.util.Locale
  * never drift apart.
  */
 private const val REPO = "chorusfruit-233/ColorDuo"
+/** PixelDuo port: the upstream release feed is not this build's release feed. */
+private const val PORT_UPDATES_DISABLED = true
 private const val API_LATEST = "https://api.github.com/repos/$REPO/releases/latest"
 
 /**
@@ -202,6 +204,12 @@ internal class UpdateController(private val context: Context) {
      */
     fun check() {
         if (state is UpdateState.Checking || state is UpdateState.Downloading) return
+        // PixelDuo is a PixelOS port with its own applicationId; ColorDuo release
+        // APKs cannot be installed over it, so never offer them.
+        if (PORT_UPDATES_DISABLED) {
+            state = UpdateState.UpToDate(installedVersion(context))
+            return
+        }
         state = UpdateState.Checking
         scope.launch {
             val current = installedVersion(context)

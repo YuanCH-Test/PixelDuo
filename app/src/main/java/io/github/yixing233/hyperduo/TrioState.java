@@ -22,7 +22,10 @@ import android.view.View;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 /**
  * Snapshot of everything the trio glyph needs: battery level / charge state, the
@@ -46,6 +49,12 @@ final class TrioState {
 
     /** Latest resolved signal levels; shared by every trio host. */
     static volatile int sWifiLevel = -1;
+    /**
+     * Ink supplied by an adapter without MIUI's battery container (PixelOS),
+     * keyed by the glyph host view. 0 means "no adapter ink yet".
+     */
+    static final Map<View, Integer> ADAPTER_INK =
+            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
     static volatile String sWifiStandard = "";
     static volatile int sMobileLevel = -1;
 
@@ -537,6 +546,12 @@ final class TrioState {
         // cell hands whichever was tinted last to all of them and every glyph
         // comes out the opposite colour to the icons beside it.
         int c = TrioHooks.rowInk(TrioHooks.rowOf(host));
+        if (c == 0) {
+            // Adapters that do not use the MIUI battery container (PixelOS) file
+            // the ink SystemUI last painted the row's icons in here.
+            final Integer adapterInk = ADAPTER_INK.get(host);
+            if (adapterInk != null) c = adapterInk.intValue();
+        }
         if (c == 0) {
             c = useTint ? tintColor : (darkIntensity > 0f ? darkColor : lightColor);
         }

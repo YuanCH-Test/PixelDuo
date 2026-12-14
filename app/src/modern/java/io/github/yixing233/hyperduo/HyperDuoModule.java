@@ -42,6 +42,13 @@ public final class HyperDuoModule extends XposedModule {
             if (Refl.cls(ColorOsHooks.METER_CLASS, param.getClassLoader()) != null) {
                 ColorOsHooks.install(new ModernRuntime(this), param.getClassLoader());
                 targetLoader = param.getClassLoader();
+            } else if (Refl.cls("com.android.systemui.statusbar.phone.PhoneStatusBarView",
+                    param.getClassLoader()) != null
+                    && Refl.cls("com.android.systemui.statusbar.phone.StatusIconContainer",
+                    param.getClassLoader()) != null) {
+                // PixelOS / AOSP SystemUI: no ColorOS model classes, the stock
+                // status bar view hierarchy instead.
+                PixelHooks.install(new ModernRuntime(this), param.getClassLoader());
             } else {
                 TrioHooks.install(new ModernRuntime(this), param.getClassLoader());
             }

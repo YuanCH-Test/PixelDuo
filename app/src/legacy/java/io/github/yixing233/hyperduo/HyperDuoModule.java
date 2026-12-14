@@ -11,9 +11,16 @@ public final class HyperDuoModule implements IXposedHookLoadPackage {
                 || !Prefs.SYSTEMUI_PACKAGE.equals(param.processName)) return;
         HookRuntime runtime = new LegacyRuntime();
         try {
-            if (Refl.cls(ColorOsHooks.METER_CLASS, param.classLoader) == null) return;
-            installed = true;
-            ColorOsHooks.install(runtime, param.classLoader);
+            if (Refl.cls(ColorOsHooks.METER_CLASS, param.classLoader) != null) {
+                installed = true;
+                ColorOsHooks.install(runtime, param.classLoader);
+            } else if (Refl.cls("com.android.systemui.statusbar.phone.PhoneStatusBarView",
+                    param.classLoader) != null
+                    && Refl.cls("com.android.systemui.statusbar.phone.StatusIconContainer",
+                    param.classLoader) != null) {
+                installed = true;
+                PixelHooks.install(runtime, param.classLoader);
+            }
         } catch (Throwable error) { runtime.log(5, "ColorDuo", "legacy install failed: " + error); }
     }
 }

@@ -3061,6 +3061,10 @@ final class TrioHooks {
             ColorOsHooks.invalidateHosts();
             return;
         }
+        if (PixelHooks.isInstalled()) {
+            PixelHooks.invalidateHosts();
+            return;
+        }
         // The bar itself is asked to lay out again as well: the host can have
         // left the tree since the last pass, and MIUI re-derives the width it
         // gives the row, so the readings have to be measured against the new

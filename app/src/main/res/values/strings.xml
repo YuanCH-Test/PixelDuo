@@ -4,8 +4,8 @@
     <string name="duo_no_service">无服务</string>
     <string name="duo_emergency_only">SOS</string>
     <string name="drawing_scene_paused">充电暂停</string>
-    <string name="app_name">ColorDuo</string>
-    <string name="xposed_description">把状态栏的 Wi-Fi、移动信号与电池合并为一个仿 iPhone Duo 的三合一体图标。</string>
+    <string name="app_name">PixelDuo</string>
+    <string name="xposed_description">PixelOS 版：把状态栏的 Wi-Fi、移动信号与电池合并为一个仿 iPhone Duo 的三合一体图标。</string>
 
 
     <string name="group_stroke">描边</string>
@@ -256,7 +256,7 @@
     <string name="about_scope_count">作用域应用</string>
     <string name="about_enabled_count">已开启显示项</string>
     <string name="about_title">更多</string>
-    <string name="about_summary">ColorDuo · 仿 iPhone Duo 三合一状态栏图标</string>
+    <string name="about_summary">PixelDuo · 仿 iPhone Duo 三合一状态栏图标</string>
 
     <string name="info_module_version">应用版本</string>
     <string name="info_framework">Xposed 框架</string>
