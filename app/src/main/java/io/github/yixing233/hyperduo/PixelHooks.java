@@ -32,6 +32,7 @@ import android.widget.LinearLayout;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -179,12 +180,19 @@ final class PixelHooks {
     // ------------------------------------------------------------- row finding
 
     private static void onBarReady(View bar) {
-        View row = bar.findViewById(resId(bar, "system_icons"));
-        if (row == null) return;
-        Host host = host(row);
-        host.bar = bar;
-        host.capture();
-        host.apply();
+        try {
+            View row = bar.findViewById(resId(bar, "system_icons"));
+            if (row == null) return;
+            Host host = host(row);
+            host.bar = bar;
+            host.capture();
+            host.apply();
+        } catch (Throwable error) {
+            // Never let adapter work escape into SystemUI's inflation pass: an
+            // exception here is a crash loop, which is what LSPosed safety mode
+            // exists to stop.
+            TrioHooks.log(TrioHooks.LOG_WARN, "PixelOS bar setup failed: " + error);
+        }
     }
 
     private static void adopt(View view) {
@@ -202,10 +210,29 @@ final class PixelHooks {
                 || (keyguardBarClass != null && keyguardBarClass.isInstance(v));
     }
 
+    private static final Map<String, Integer> IDS = new HashMap<>();
+
+    /** {@code mIconColor} per concrete icon-view class, resolved once. */
+    private static final Map<Class<?>, java.lang.reflect.Field> ICON_COLOUR = new HashMap<>();
+
+    private static java.lang.reflect.Field iconColourField(Class<?> type) {
+        synchronized (ICON_COLOUR) {
+            if (ICON_COLOUR.containsKey(type)) return ICON_COLOUR.get(type);
+            java.lang.reflect.Field f = Refl.field(type, "mIconColor");
+            ICON_COLOUR.put(type, f);
+            return f;
+        }
+    }
+
     private static int resId(View view, String name) {
         if (view == null) return 0;
+        Integer cached = IDS.get(name);
+        if (cached != null) return cached;
         try {
-            return view.getResources().getIdentifier(name, "id", "com.android.systemui");
+            int id = view.getResources().getIdentifier(name, "id", "com.android.systemui");
+            // Do not cache a miss: resources may not be ready on the first call.
+            if (id != 0) IDS.put(name, id);
+            return id;
         } catch (Throwable t) {
             return 0;
         }
@@ -236,11 +263,18 @@ final class PixelHooks {
         }
     }
 
+    /**
+     * Views this module has hidden. A flat static set rather than a scan of the
+     * hosts: this runs on every {@code View.setVisibility} in SystemUI, which is
+     * one of the hottest paths in the process.
+     */
+    private static final Set<View> HIDDEN = java.util.Collections.newSetFromMap(
+            new WeakHashMap<View, Boolean>());
+
     private static boolean isHiddenByHost(View v) {
-        for (Host host : hosts()) {
-            if (host.nativeHidden.contains(v)) return true;
+        synchronized (HIDDEN) {
+            return HIDDEN.contains(v);
         }
-        return false;
     }
 
     private static List<Host> hosts() {
@@ -302,13 +336,25 @@ final class PixelHooks {
 
         void capture() {
             if (glyphView.getParent() != null) return;
-            View container = row.findViewById(resId(row, "statusIcons"));
-            ViewGroup parent = container instanceof ViewGroup ? (ViewGroup) container
-                    : row instanceof ViewGroup ? (ViewGroup) row : null;
-            if (parent == null) return;
-            // The glyph sits with the status icons (the battery slot is the first
-            // one in the row), ahead of whatever Wi-Fi / mobile views are there.
-            parent.addView(glyphView, 0, new LinearLayout.LayoutParams(dp(24), dp(20)));
+            // The glyph goes into the row (system_icons), never into statusIcons:
+            // StatusIconContainer.onMeasure casts EVERY child to
+            // StatusIconDisplayable, so a plain ImageView added there is a
+            // ClassCastException inside the measure pass and a SystemUI crash loop.
+            if (!(row instanceof ViewGroup)) return;
+            ViewGroup parent = (ViewGroup) row;
+            // Never add a child from inside a measure/layout pass.
+            if (parent.isInLayout()) return;
+            View icons = row.findViewById(resId(row, "statusIcons"));
+            // The battery is the right-most status icon on PixelOS, so the glyph
+            // belongs AFTER the icon container, not before it.
+            int index = parent.getChildCount();
+            if (icons != null) {
+                int at = parent.indexOfChild(icons);
+                if (at >= 0) index = at + 1;
+            }
+            // Let the container pick its own LayoutParams subclass: system_icons is
+            // a LinearLayout on this ROM, but the adapter must not assume it.
+            parent.addView(glyphView, index, new ViewGroup.LayoutParams(dp(24), dp(20)));
         }
 
         int dp(int value) {
@@ -349,6 +395,7 @@ final class PixelHooks {
                 nextSample = now + 1000L;
                 sampleNow();
             }
+            sampleIconColour();
             publishState();
         }
 
@@ -404,6 +451,40 @@ final class PixelHooks {
             } catch (Throwable ignored) {}
         }
 
+        /**
+         * Reads the colour SystemUI is currently painting its own status icons in.
+         *
+         * <p>{@code StatusBarIconView.mIconColor} is that answer at any instant,
+         * which is what the glyph needs: the {@code onDarkChanged} hook only fires
+         * on a change, so a bar that never changes colour before the first draw
+         * would otherwise paint the glyph in the fallback colour (white), which is
+         * invisible on a light status bar.
+         *
+         * <p>Read through the icon container so the value tracks the row the glyph
+         * sits in. Any failure leaves the adapter ink as it was.
+         */
+        void sampleIconColour() {
+            try {
+                View icons = row.findViewById(resId(row, "statusIcons"));
+                if (!(icons instanceof ViewGroup)) return;
+                ViewGroup group = (ViewGroup) icons;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    View child = group.getChildAt(i);
+                    Object colour = Refl.get(iconColourField(child.getClass()), child);
+                    if (colour instanceof Number) {
+                        int c = ((Number) colour).intValue();
+                        if (c != 0) {
+                            ink = c;
+                            TrioState.ADAPTER_INK.put(glyphView, c);
+                            return;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // keep the last colour
+            }
+        }
+
         private void publishState() {
             // TrioState.refresh() copies the statics into instance fields and
             // keeps the battery fields we set (MIUI fields are absent here).
@@ -448,6 +529,45 @@ final class PixelHooks {
             TrioState.sDataSlot = dataSlot;
             TrioState.sMobileLevel = dataSlot >= 0
                     ? levels[dataSlot] : Math.max(levels[0], levels[1]);
+            // The network type label. PixelOS has no text model to read (that is a
+            // ColorOS artefact), so it is derived from telephony directly, through
+            // the same numeric mapping the ColorOS path uses.
+            TrioState.sMobileType = networkTypeLabel(tel, ctx);
+        }
+
+        /**
+         * The RAT the data connection is on, as the status bar would print it.
+         *
+         * <p>Read on the default-data subscription: the label describes the data
+         * link, not voice. {@code getDataNetworkType} needs READ_PHONE_STATE, which
+         * this process holds as {@code android.uid.systemui}; any refusal leaves the
+         * label empty rather than guessing.
+         */
+        private static String networkTypeLabel(TelephonyManager tel, Context ctx) {
+            try {
+                TelephonyManager data = tel;
+                int subId = SubscriptionManager.getDefaultDataSubscriptionId();
+                if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                    TelephonyManager per = tel.createForSubscriptionId(subId);
+                    if (per != null) data = per;
+                }
+                int display = 0;
+                int override = 0;
+                int voice = 0;
+                Object o = Refl.callByName(data, "getDataNetworkType");
+                if (o instanceof Integer) display = (Integer) o;
+                try {
+                    Object ov = Refl.callByName(data, "getNetworkTypeInService");
+                    if (ov instanceof Integer) override = (Integer) ov;
+                } catch (Throwable ignored) {}
+                try {
+                    Object v = Refl.callByName(data, "getVoiceNetworkType");
+                    if (v instanceof Integer) voice = (Integer) v;
+                } catch (Throwable ignored) {}
+                return ColorOsPolicy.radioType(display, override, display, voice);
+            } catch (Throwable ignored) {
+                return "";
+            }
         }
 
         private static String wifiStandard(WifiInfo info) {
@@ -471,16 +591,35 @@ final class PixelHooks {
             if (row instanceof ViewGroup) hideIn((ViewGroup) row);
         }
 
+        /**
+         * Hides the native status icons inside {@code group}.
+         *
+         * <p>Stops at the first matching view: the composite Wi-Fi / mobile views
+         * have their own children, and hiding those individually would leave the
+         * composite's layout pass with views it does not expect. Descent only
+         * continues through plain containers (the row itself, the icon container).
+         */
         void hideIn(ViewGroup group) {
             for (int i = group.getChildCount() - 1; i >= 0; i--) {
                 View child = group.getChildAt(i);
                 if (child == glyphView) continue;
                 if (isNativeStatusIcon(child)) {
                     hide(child);
-                } else if (child instanceof ViewGroup) {
+                } else if (isContainer(child)) {
                     hideIn((ViewGroup) child);
                 }
             }
+        }
+
+        /** Only plain layout containers are walked; composite icon views are not. */
+        boolean isContainer(View v) {
+            final String name = v.getClass().getName();
+            return name.equals("android.widget.LinearLayout")
+                    || name.equals("android.widget.FrameLayout")
+                    || name.equals("android.widget.RelativeLayout")
+                    || name.endsWith("AlphaOptimizedLinearLayout")
+                    || name.endsWith("AlphaOptimizedFrameLayout")
+                    || name.endsWith("StatusIconContainer");
         }
 
         boolean isNativeStatusIcon(View v) {
@@ -504,6 +643,7 @@ final class PixelHooks {
             if (nativeHidden.add(v)) {
                 nativeVisibility.put(v, v.getVisibility());
             }
+            synchronized (HIDDEN) { HIDDEN.add(v); }
             if (v.getVisibility() != View.GONE) v.setVisibility(View.GONE);
         }
 
@@ -515,6 +655,7 @@ final class PixelHooks {
             Map<View, Integer> restoreVisibility = new IdentityHashMap<>(nativeVisibility);
             nativeHidden.clear();
             nativeVisibility.clear();
+            synchronized (HIDDEN) { HIDDEN.removeAll(hidden); }
             if (glyphView != null) glyphView.setVisibility(View.GONE);
             for (View v : hidden) {
                 Integer original = restoreVisibility.get(v);
@@ -532,12 +673,20 @@ final class PixelHooks {
 
         void updateGlyphSize() {
             // Match the stock status icon height; width scales with the ring aspect.
-            ViewGroup.LayoutParams p = glyphView.getLayoutParams();
+            // Only resize between layout passes: calling setLayoutParams from inside
+            // a measure/layout pass schedules another layout, which is how a status
+            // bar turns into a relayout loop.
             int height = Math.max(dp(18), row.getHeight());
             int width = Math.round(height * 1.2f);
-            if (p.width != width || p.height != height) {
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(width, height);
-                lp.gravity = Gravity.CENTER_VERTICAL;
+            ViewGroup.LayoutParams p = glyphView.getLayoutParams();
+            if (p == null || (p.width == width && p.height == height)) return;
+            if (((View) row).isInLayout()) return;
+            ViewGroup.LayoutParams lp = glyphView.getLayoutParams();
+            if (lp == null) {
+                glyphView.setLayoutParams(new ViewGroup.LayoutParams(width, height));
+            } else {
+                lp.width = width;
+                lp.height = height;
                 glyphView.setLayoutParams(lp);
             }
         }
