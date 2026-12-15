@@ -20,8 +20,12 @@ android {
         applicationId = "io.github.chorusfruit_233.pixelduo"
         minSdk = 29
         targetSdk = 36
-        versionCode = tagVersionCode ?: 10084
-        versionName = tagVersionName ?: "0.4.9"
+        // PixelDuo numbers its own line from 0.1: this port is not a ColorDuo
+        // release, and inheriting 0.4.9 made the two impossible to tell apart in
+        // the LSPosed manager. The code follows major*10000 + minor*100 + patch,
+        // so 0.1 leaves room for 0.1.1 and 0.9 without renumbering.
+        versionCode = tagVersionCode ?: 100
+        versionName = tagVersionName ?: "0.1"
     }
 
     flavorDimensions += "xposedApi"
