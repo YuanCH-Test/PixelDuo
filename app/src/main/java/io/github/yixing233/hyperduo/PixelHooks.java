@@ -69,6 +69,8 @@ final class PixelHooks {
             "com.android.systemui.statusbar.StatusBarIconView";
     private static final String BATTERY_CONTROLLER =
             "com.android.systemui.statusbar.policy.BatteryControllerImpl";
+    private static final String SHADE_HEADER =
+            "com.android.systemui.shade.ShadeHeaderController";
 
     /**
      * The level and charging state SystemUI itself is working from.
@@ -147,12 +149,41 @@ final class PixelHooks {
         // Re-hide native views SystemUI's binders show again after we hid them.
         Method visibility = Refl.method(View.class, "setVisibility", int.class);
         count += around(module, visibility, call -> {
-            if (call.receiver instanceof View && isHiddenByHost((View) call.receiver)
-                    && call.args.length == 1 && call.args[0] instanceof Integer
-                    && (Integer) call.args[0] != View.GONE) {
+            if (!(call.receiver instanceof View)) return;
+            View view = (View) call.receiver;
+            if (call.args.length != 1 || !(call.args[0] instanceof Integer)) return;
+            if ((Integer) call.args[0] == View.GONE) return;
+            if (!TrioConfig.get().enabled) return;
+            // Battery is matched by shape as well as by the recorded set, because
+            // the keyguard re-shows its capsule when a charger is connected and
+            // that happens on a view the sweep may not have reached yet.
+            if (isHiddenByHost(view) || (isBatteryView(view) && isOnHostedSurface(view))) {
                 call.args[0] = View.GONE;
+                // Remember it here too: a battery the system re-shows during a
+                // lock transition reaches this path before any host owns the new
+                // tree, so the recan in invalidateHosts needs the name already.
+                synchronized (HIDDEN) { HIDDEN.add(view); }
+                view.post(PixelHooks::invalidateHosts);
             }
         }, null);
+        // The keyguard re-evaluates what it shows on every lock/unlock transition,
+        // and puts its battery back while doing so. Re-apply after each of those
+        // passes rather than relying on the visibility intercept alone: during a
+        // re-inflate the new tree has no host yet, so the intercept has nothing to
+        // scope itself to and lets the write through.
+        Class<?> keyguard = Refl.cls(
+                "com.android.systemui.statusbar.phone.KeyguardStatusBarViewController", loader);
+        if (keyguard != null) {
+            for (String name : new String[] {"updateViewState", "onViewAttached",
+                    "animateKeyguardStatusBarIn"}) {
+                Method m = Refl.methodDeep(keyguard, name);
+                count += after(module, m, call -> invalidateHosts());
+            }
+        }
+        // The QS header is a separate view tree with its own icon container; the
+        // status bar hooks never see it, so it needs a host of its own.
+        Class<?> shadeHeader = Refl.cls(SHADE_HEADER, loader);
+        if (shadeHeader != null) count += hookShadeHeader(module, shadeHeader);
         // The battery reading SystemUI itself uses. Hooked on the receiver so the
         // values are taken as they are updated, not polled from a stale field.
         Class<?> controller = Refl.cls(BATTERY_CONTROLLER, loader);
@@ -161,6 +192,47 @@ final class PixelHooks {
         }
         TrioHooks.log(TrioHooks.LOG_INFO,
                 "PixelOS adapter installed, hooks=" + count + " phoneBar=" + phoneBarClass.getName());
+    }
+
+    /**
+     * Attaches a host to the pull-down header.
+     *
+     * <p>The header is a MotionLayout of its own: it carries a second statusIcons
+     * container and its own battery view, none of which are descendants of the
+     * status bar view.
+     */
+    private static int hookShadeHeader(HookRuntime module, Class<?> header) {
+        Method init = Refl.methodDeep(header, "onInit");
+        return after(module, init, call -> {
+            try {
+                Object self = call.receiver;
+                Object root = Refl.get(HEADER_FIELD(self == null ? null : self.getClass()), self);
+                if (!(root instanceof View)) return;
+                ViewGroup headerRoot = (ViewGroup) root;
+                View rows = headerRoot.findViewById(resId(headerRoot, "hover_system_icons_container"));
+                if (rows == null) rows = headerRoot.findViewById(resId(headerRoot, "statusIcons"));
+                if (rows == null) rows = headerRoot;
+                Host host = host(rows);
+                host.bar = headerRoot;
+                host.capture();
+                host.apply();
+            } catch (Throwable error) {
+                TrioHooks.log(TrioHooks.LOG_WARN, "PixelOS shade header setup failed: " + error);
+            }
+        });
+    }
+
+    /** The header field of ShadeHeaderController, cached. */
+    private static final Map<Class<?>, java.lang.reflect.Field> HEADER_FIELDS = new HashMap<>();
+
+    private static java.lang.reflect.Field HEADER_FIELD(Class<?> type) {
+        if (type == null) return null;
+        synchronized (HEADER_FIELDS) {
+            if (!HEADER_FIELDS.containsKey(type)) {
+                HEADER_FIELDS.put(type, Refl.field(type, "header"));
+            }
+            return HEADER_FIELDS.get(type);
+        }
     }
 
     private static int hookBatteryController(HookRuntime module, Class<?> controller) {
@@ -370,6 +442,50 @@ final class PixelHooks {
      */
     private static final Set<View> HIDDEN = java.util.Collections.newSetFromMap(
             new WeakHashMap<View, Boolean>());
+
+    /**
+     * Whether this view is a battery indicator, judged from the view alone.
+     *
+     * <p>Used on the visibility write path, where there is no host to ask: the
+     * keyguard's own controller re-shows its battery when charging starts, and that
+     * write has to be refused regardless of which surface it came from.
+     */
+    private static boolean isBatteryView(View v) {
+        for (Class<?> c = v.getClass(); c != null && c != View.class; c = c.getSuperclass()) {
+            final String name = c.getName();
+            if (name.contains("BatteryMeter") || name.contains("StatusBarBattery")
+                    || name.contains("UnifiedBattery")) return true;
+        }
+        int id = v.getId();
+        if (id != View.NO_ID) {
+            try {
+                String entry = v.getResources().getResourceEntryName(id);
+                if (entry != null) {
+                    entry = entry.toLowerCase();
+                    if (entry.contains("battery")) return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    /**
+     * Whether a view lives under a bar that this module already hosts.
+     *
+     * <p>Scopes the battery suppression to the surfaces whose icons the glyph
+     * replaces. Without it, every battery view in the process would be forced GONE,
+     * including ones outside any status bar.
+     */
+    private static boolean isOnHostedSurface(View v) {
+        for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
+            View ancestor = (View) p;
+            if (isBar(ancestor)) return true;
+            synchronized (HOSTS) {
+                if (HOSTS.containsKey(ancestor)) return true;
+            }
+        }
+        return false;
+    }
 
     private static boolean isHiddenByHost(View v) {
         synchronized (HIDDEN) {
@@ -822,11 +938,49 @@ final class PixelHooks {
             hideById("mobile_combo");
             hideById("battery_meter_composable_view");
             hideById("battery_meter_view");
+            hideById("batteryRemainingIcon");
             // ... and by class / shape, because a Compose battery or a stacked
             // mobile view may not carry an id inside this row.
             View container = row.findViewById(resId(row, "statusIcons"));
             if (container instanceof ViewGroup) hideIn((ViewGroup) container);
             if (row instanceof ViewGroup) hideIn((ViewGroup) row);
+            hideBattery();
+        }
+
+        /**
+         * Hides the system's battery indicator wherever it sits in this row.
+         *
+         * <p>A dedicated pass rather than another entry in the icon name list: the
+         * Android 17 status bar battery is a Compose capsule whose view carries no
+         * battery-shaped class name, so a name list cannot see it. This looks for
+         * battery by class name, by resource id name, and by being the trailing
+         * unlabelled Compose child of the row - the slot the capsule occupies.
+         */
+        /**
+         * Hides the system's battery indicator anywhere on this surface.
+         *
+         * <p>Scanned from the bar rather than from the icon row: the keyguard keeps
+         * its battery in {@code status_icon_area}, beside the row rather than inside
+         * it, which is why a row-scoped sweep let the capsule reappear when the
+         * keyguard re-evaluated its visibility after a charger was connected.
+         */
+        void hideBattery() {
+            View start = bar != null ? bar : row;
+            if (!(start instanceof ViewGroup)) return;
+            hideBatteryIn((ViewGroup) start, 0);
+        }
+
+        private void hideBatteryIn(ViewGroup group, int depth) {
+            if (depth > 6) return;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                View child = group.getChildAt(i);
+                if (child == glyphView) continue;
+                if (isBatteryIndicator(child)) {
+                    hide(child);
+                    continue;
+                }
+                if (child instanceof ViewGroup) hideBatteryIn((ViewGroup) child, depth + 1);
+            }
         }
 
         /**
@@ -868,6 +1022,32 @@ final class PixelHooks {
                     || name.contains("BatteryMeterView")
                     || name.contains("StatusBarBattery")
                     || name.contains("BatteryMeter");
+        }
+
+        /**
+         * Whether a view is the system's battery indicator, in any of its shapes.
+         *
+         * <p>Separate from {@link #isNativeStatusIcon} on purpose: the battery is the
+         * one icon that must be hidden on surfaces where the glyph itself is not
+         * drawn, so it is matched by intent rather than folded into the broader
+         * "do not show the native icon" list.
+         *
+         * <p>Android 17 draws the status bar battery as a Compose capsule bound by
+         * {@code UnifiedBatteryViewBinder}; its view is a bare {@code ComposeView}
+         * with no battery-ish class name, which is why a name list alone missed it.
+         */
+        boolean isBatteryIndicator(View v) {
+            if (v == null || v == glyphView) return false;
+            final String name = v.getClass().getName();
+            if (name.contains("Battery") || name.contains("battery")) return true;
+            final int id = v.getId();
+            if (id != View.NO_ID) {
+                try {
+                    String entry = v.getResources().getResourceEntryName(id);
+                    if (entry != null && entry.toLowerCase().contains("battery")) return true;
+                } catch (Throwable ignored) {}
+            }
+            return false;
         }
 
         void hideById(String name) {
@@ -979,8 +1159,18 @@ final class PixelHooks {
                 canvas.translate(getBounds().left, getBounds().top);
                 canvas.clipRect(0, 0, getBounds().width(), getBounds().height());
                 logDraw(getBounds().width(), getBounds().height());
+                TrioSettings cfg = TrioConfig.get();
                 TrioRenderer.drawState(canvas, getBounds().width(), getBounds().height(),
-                        host.state, TrioConfig.get());
+                        host.state, cfg);
+                // The charge flow is a time-based sweep: it needs a frame every vsync
+                // while it runs, or it freezes at whatever phase the last state
+                // change left it on.
+                if (TrioRenderer.chargeFlowActive(cfg, host.state.level, host.state.charging,
+                        host.state.chargingPaused)
+                        && host.glyphView.isShown()
+                        && host.row.getWindowVisibility() == View.VISIBLE) {
+                    host.glyphView.postInvalidateOnAnimation();
+                }
             } catch (Throwable error) {
                 host.failed = true;
                 MAIN.post(() -> host.fail(error));
