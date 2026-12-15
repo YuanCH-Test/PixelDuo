@@ -701,10 +701,12 @@ internal fun partsForPage(settings: TrioSettings): List<TrioSettingsPart> {
     // that class is resolved by a composable, and this runs inside a LazyListScope.
     val style = Prefs.normalizeTrioStyle(settings.trioStyle)
     val slotted = style == Prefs.STYLE_RING || style == Prefs.STYLE_CAPSULE
+    // PixelDuo: power/temperature and the clock are not available on ported ROMs - the
+    // battery HAL does not answer the current/voltage/charge-counter queries and the
+    // clock path is the ColorOS text model's. Leave them out of the page rather than
+    // offer a row that changes nothing.
     return listOf(TrioSettingsPart.Appearance, TrioSettingsPart.Battery, TrioSettingsPart.Wifi,
-        TrioSettingsPart.Mobile, TrioSettingsPart.Value, TrioSettingsPart.Bolt,
-        TrioSettingsPart.Readouts) +
-        if (slotted) listOf(TrioSettingsPart.Clock) else emptyList()
+        TrioSettingsPart.Mobile, TrioSettingsPart.Value, TrioSettingsPart.Bolt)
 }
 
 @Composable

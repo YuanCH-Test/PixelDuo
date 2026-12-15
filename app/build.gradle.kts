@@ -17,7 +17,7 @@ android {
 
     defaultConfig {
         // Keep the source namespace for upstream merges; install ColorDuo independently.
-        applicationId = "io.github.chorusfruit_233.pixelduo"
+        applicationId = "com.dsh_flash.pixelduo"
         minSdk = 29
         targetSdk = 36
         // PixelDuo numbers its own line from 0.1: this port is not a ColorDuo

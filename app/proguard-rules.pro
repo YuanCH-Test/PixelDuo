@@ -10,3 +10,11 @@
 -dontwarn io.github.libxposed.**
 
 -dontwarn de.robv.android.xposed.**
+
+# The PixelOS adapter identifies the status bar battery capsule by class name
+# (androidx.compose.ui.platform.ComposeView / AbstractComposeView). R8 sees
+# those classes on the module's own classpath and rewrites the literals to
+# the obfuscated names, so in release the name comparison never matched and
+# the capsule stayed visible. Keep both names unobfuscated.
+-keep class androidx.compose.ui.platform.AbstractComposeView { *; }
+-keep class androidx.compose.ui.platform.ComposeView { *; }
