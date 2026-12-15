@@ -24,8 +24,8 @@ android {
         // release, and inheriting 0.4.9 made the two impossible to tell apart in
         // the LSPosed manager. The code follows major*10000 + minor*100 + patch,
         // so 0.1 leaves room for 0.1.1 and 0.9 without renumbering.
-        versionCode = tagVersionCode ?: 100
-        versionName = tagVersionName ?: "0.1"
+        versionCode = tagVersionCode ?: 200
+        versionName = tagVersionName ?: "0.2"
     }
 
     flavorDimensions += "xposedApi"
