@@ -89,8 +89,6 @@ Xposed 框架适配都不是我写的，我只是把系统接入那一层换成�
   原始绘图（`TrioRenderer`）、环/胶囊/矩形三套布局、组件排序与几何（`TrioGeometry`、`TrioZones`）、
   外观配置（`TrioAppearance`）和整套 Miuix 设置界面都出自这里，由 **yixing233** 与 HyperDuo
   贡献者编写。PixelDuo 画出来的每一个像素都来自这份代码。
-- **[jahn2007](https://github.com/jahn2007)** —— legacy 分支的传统 Xposed API 适配
-  （`LegacyRuntime`、`LegacySettings`），本仓库的 legacy 变体直接沿用。
 
 **关键依赖**
 
