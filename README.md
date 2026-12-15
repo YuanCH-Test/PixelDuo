@@ -72,3 +72,41 @@ ColorDuo 的 PixelOS 移植：面向 **PixelOS（Android 17 / API 37，AOSP Syst
 - 代码：<https://github.com/YuanCH-Test/PixelDuo>
 - 分支：`pixelduo-port`（默认分支）
 - 上游说明保留在 [README-UPSTREAM.md](README-UPSTREAM.md)
+
+## 致谢
+
+这个移植几乎全部建立在别人已经做好的东西上。绘图、几何、设置界面、状态机、字体处理和
+Xposed 框架适配都不是我写的，我只是把系统接入那一层换成了 PixelOS 的。
+
+**直接上游**
+
+- **[chorusfruit-233/ColorDuo](https://github.com/chorusfruit-233/ColorDuo)** —— 本仓库的 fork 来源，
+  GPL-3.0-only。它的 ColorOS 15–17 适配层（`ColorOsHooks`、`ColorOsPolicy`、`ColorOsSizing` 等）
+  精确定义了这个模块"接管系统图标"需要满足的全部约束——包括我需要绕开的每一条。
+  ColorDuo 本身完全由 Codex 维护，其详尽的中文开发文档和离线检查是这次移植能快速定位
+  视图结构问题的直接原因。
+- **[yixing233/HyperDuo](https://github.com/yixing233/HyperDuo)** —— 上游的上游。三合一体图标的
+  原始绘图（`TrioRenderer`）、环/胶囊/矩形三套布局、组件排序与几何（`TrioGeometry`、`TrioZones`）、
+  外观配置（`TrioAppearance`）和整套 Miuix 设置界面都出自这里，由 **yixing233** 与 HyperDuo
+  贡献者编写。PixelDuo 画出来的每一个像素都来自这份代码。
+- **[jahn2007](https://github.com/jahn2007)** —— legacy 分支的传统 Xposed API 适配
+  （`LegacyRuntime`、`LegacySettings`），本仓库的 legacy 变体直接沿用。
+
+**关键依赖**
+
+- **kyant0** 的 `backdrop` 与 `shapes` —— 设置界面的磨砂玻璃质感与 squircle 形状。
+- **Yukonga** 的 Miuix 系列（`miuix-ui`、`miuix-preference`、`miuix-icons`、`miuix-blur`、`miuix-nav`）
+  —— 整个设置界面的控件与模糊。
+- **libxposed**（`io.github.libxposed:api` / `service` 102）与 **rovo89 的传统 Xposed API 82**
+  —— 两种框架接入面。
+- **Lucide**（`com.composables:icons-lucide`）—— 界面上的若干图标。
+
+**本项目新增**
+
+只有 `PixelHooks.java` 和两个入口分支的选择逻辑是本移植写的：以 PixelOS 的 AOSP 状态栏
+（`system_icons` / `StatusIconContainer` / `ModernStatusBar*View` / Compose 电池胶囊）为接入点，
+从框架直接取电量、Wi-Fi、双卡信号与网络制式，并把原生图标隐藏掉。
+
+## 许可证
+
+[GPL-3.0-only](LICENSE)，与上游一致。
